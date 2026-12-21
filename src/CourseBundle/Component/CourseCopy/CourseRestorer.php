@@ -1306,7 +1306,7 @@ class CourseRestorer
                     return null;
                 }
 
-                return $this->resourceFileAbsPathFromDocument($srcDoc) ?: null;
+                return $docRepo->getAbsolutePathForDocument($srcDoc);
             }
 
             // Defense in depth against path traversal: $item->path comes from the

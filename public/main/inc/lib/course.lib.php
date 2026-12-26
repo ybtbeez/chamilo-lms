@@ -4697,6 +4697,7 @@ class CourseManager
                 $baseRestorer->skip_content = $params;
 
                 // Restore into destination base (session 0).
+                $baseRestorer->setDirectCopy();
                 $baseRestorer->restore(
                     $destination_course_code,
                     0,
@@ -4717,6 +4718,7 @@ class CourseManager
                 $sessionRestorer->skip_content = $params;
 
                 // Restore into destination session (no base).
+                $sessionRestorer->setDirectCopy();
                 $sessionRestorer->restore(
                     $destination_course_code,
                     $destination_session_id,
@@ -6931,6 +6933,7 @@ class CourseManager
 
             $cr = new CourseRestorer($course);
             $cr->set_file_option();
+            $cr->setDirectCopy();
             $cr->restore($courseCode);
         } catch (\Throwable $e) {
             // Never block course creation if template copy fails

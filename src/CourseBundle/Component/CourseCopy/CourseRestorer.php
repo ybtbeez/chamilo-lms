@@ -23,13 +23,16 @@ use Chamilo\CoreBundle\Entity\Session as SessionEntity;
 use Chamilo\CoreBundle\Entity\Tool;
 use Chamilo\CoreBundle\Framework\Container;
 use Chamilo\CoreBundle\Helpers\ChamiloHelper;
+use Chamilo\CoreBundle\Helpers\ResourceUploadDirectory;
 use Chamilo\CoreBundle\Repository\AssetRepository;
-use Chamilo\CoreBundle\Repository\CStudentPublicationRepository;
+use Chamilo\CoreBundle\Repository\CourseRelUserRepository;
 use Chamilo\CoreBundle\Repository\ResourceLinkRepository;
 use Chamilo\CoreBundle\Repository\ResourceNodeRepository;
 use Chamilo\CoreBundle\Tool\User;
 use Chamilo\CourseBundle\Entity\CAnnouncement;
 use Chamilo\CourseBundle\Entity\CAnnouncementAttachment;
+use Chamilo\CourseBundle\Entity\CAssignment;
+use Chamilo\CourseBundle\Entity\CAssignmentSettings;
 use Chamilo\CourseBundle\Entity\CAttendance;
 use Chamilo\CourseBundle\Entity\CAttendanceCalendar;
 use Chamilo\CourseBundle\Entity\CCalendarEvent;
@@ -56,8 +59,6 @@ use Chamilo\CourseBundle\Entity\CQuizQuestionCategory;
 use Chamilo\CourseBundle\Entity\CQuizQuestionOption;
 use Chamilo\CourseBundle\Entity\CQuizRelQuestion;
 use Chamilo\CourseBundle\Entity\CQuizRelQuestionCategory;
-use Chamilo\CourseBundle\Entity\CStudentPublication;
-use Chamilo\CourseBundle\Entity\CStudentPublicationAssignment;
 use Chamilo\CourseBundle\Entity\CSurvey;
 use Chamilo\CourseBundle\Entity\CSurveyQuestion;
 use Chamilo\CourseBundle\Entity\CSurveyQuestionOption;
@@ -70,14 +71,13 @@ use Chamilo\CourseBundle\Entity\CWiki;
 use Chamilo\CourseBundle\Entity\CWikiCategory;
 use Chamilo\CourseBundle\Entity\CWikiConf;
 use Chamilo\CourseBundle\Entity\CWikiDiscuss;
+use Chamilo\CourseBundle\Repository\CAssignmentRepository;
 use Chamilo\CourseBundle\Repository\CGlossaryCategoryRepository;
 use Chamilo\CourseBundle\Repository\CGlossaryRepository;
 use Chamilo\CourseBundle\Repository\CLinkCategoryRepository;
 use Chamilo\CourseBundle\Repository\CLinkRepository;
 use Chamilo\CourseBundle\Repository\CWikiCategoryRepository;
 use Chamilo\CourseBundle\Repository\CWikiRepository;
-use CourseManager;
-use Database;
 use DateTime;
 use DateTimeImmutable;
 use DateTimeInterface;
@@ -96,7 +96,6 @@ use SplFileInfo;
 use stdClass;
 use SurveyManager;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
-use Symfony\Component\HttpKernel\KernelInterface;
 use Throwable;
 use Traversable;
 use ZipArchive;
@@ -105,12 +104,14 @@ use const ENT_HTML5;
 use const ENT_QUOTES;
 use const FILEINFO_MIME_TYPE;
 use const FILTER_VALIDATE_BOOLEAN;
+use const FILTER_VALIDATE_INT;
 use const GLOB_ONLYDIR;
 use const JSON_PARTIAL_OUTPUT_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 use const PATHINFO_EXTENSION;
 use const PHP_URL_PATH;
+use const SORT_NUMERIC;
 
 /**
  * Class CourseRestorer.
@@ -130,26 +131,28 @@ class CourseRestorer
 
     /**
      * The course-object.
-     *
-     * @var object
      */
-    public $course;
+    public object $course;
 
-    /** @var array<string, mixed>|null */
-    public $destination_course_info;
+    /**
+     * @var array<string, mixed>|null
+     */
+    public ?array $destination_course_info = null;
 
     /**
      * What to do with files with same name (FILE_SKIP, FILE_RENAME, FILE_OVERWRITE).
-     *
-     * @var int
      */
-    public $file_option;
+    public int $file_option;
 
-    /** @var bool */
-    public $set_tools_invisible_by_default;
+    public bool $set_tools_invisible_by_default;
 
-    /** @var array */
-    public $skip_content;
+    public array $skip_content;
+
+    /**
+     * True when the content comes from a course of this platform and not from a backup: its files are not searched
+     * in the backups that an unfinished import can have left.
+     */
+    public bool $isCopy = false;
 
     // Track if documents were already restored during this restore run.
     private bool $documentsRestored = false;
@@ -164,7 +167,7 @@ class CourseRestorer
      *
      * @var string[]
      */
-    public $tools_to_restore = [
+    public array $tools_to_restore = [
         'documents',
         'announcements',
         'attendance',
@@ -195,32 +198,25 @@ class CourseRestorer
      *
      * @var array<string, mixed>
      */
-    public $tool_copy_settings = [];
+    public array $tool_copy_settings = [];
 
     /**
      * If true adds the text "copy" in the title of an item (only for LPs right now).
-     *
-     * @var bool
      */
-    public $add_text_in_items = false;
+    public bool $add_text_in_items = false;
 
-    /** @var int|null */
-    public $destination_course_id;
+    public ?int $destination_course_id = null;
     public bool $copySessionContent = false;
 
     /**
      * Optional course origin id (legacy).
-     *
-     * @var int|string|null
      */
-    private $course_origin_id;
+    private int|string|null $course_origin_id = null;
 
     /**
      * First teacher (owner) used for forums/posts.
-     *
-     * @var int
      */
-    private $first_teacher_id = 0;
+    private int $first_teacher_id = 0;
 
     private array $htmlFoldersByCourseDir = [];
 
@@ -243,6 +239,11 @@ class CourseRestorer
      * $failedTools so that the user is told which setting to change.
      */
     private bool $scormImportDisabled = false;
+
+    /**
+     * The content comes from a course of this platform, not from a backup file.
+     */
+    private bool $directCopy = false;
 
     /**
      * @param Course $course
@@ -281,6 +282,23 @@ class CourseRestorer
     {
         $this->file_option = $option;
         $this->dlog('File option set', ['file_option' => $this->file_option]);
+    }
+
+    /**
+     * Tell that the content was just built from a course of this platform, so files are read from the source
+     * resources and never from a backup.
+     *
+     * Security: never call this for an imported backup. Its ids are not trusted, and could point to the attachments of
+     * any course.
+     */
+    public function setDirectCopy(bool $directCopy = true): void
+    {
+        $this->directCopy = $directCopy;
+    }
+
+    private function isDirectCopy(): bool
+    {
+        return $this->directCopy || $this->isCopy;
     }
 
     /**
@@ -339,14 +357,9 @@ class CourseRestorer
 
         // Resolve teacher for forum/thread/post ownership
         $this->first_teacher_id = api_get_user_id();
-        $teacher_list = CourseManager::get_teacher_list_from_course_code($course_info['code']);
-        if (!empty($teacher_list)) {
-            foreach ($teacher_list as $t) {
-                $this->first_teacher_id = (int) $t['user_id'];
-
-                break;
-            }
-        }
+        $this->first_teacher_id = Container::$container->get(CourseRelUserRepository::class)
+            ->getTeacherIds($this->destination_course_id)[0] ?? $this->first_teacher_id
+        ;
 
         if (empty($this->course)) {
             $this->dlog('No source course found');
@@ -498,7 +511,7 @@ class CourseRestorer
         $src = $this->course->info ?? [];
 
         if (!empty($src['language'])) {
-            $language = Database::getManager()->getRepository(Language::class)->findOneBy([
+            $language = Container::getEntityManager()->getRepository(Language::class)->findOneBy([
                 'isocode' => (string) $src['language'],
             ]);
             if ($language instanceof Language) {
@@ -530,7 +543,7 @@ class CourseRestorer
             $courseEntity->setUnsubscribe((bool) $src['unsubscribe']);
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $em->persist($courseEntity);
         $restoredRows = $this->restoreCourseSettingRows($courseEntity, $em);
         $em->flush();
@@ -733,6 +746,10 @@ class CourseRestorer
 
         // Resolve the import root deterministically:
         $resolveImportRoot = function (): string {
+            if ($this->isCopy) {
+                return '';
+            }
+
             $metaRoot = (string) ($this->course->resources['__meta']['archiver_root'] ?? '');
             if ('' !== $metaRoot && is_dir($metaRoot) && (is_file($metaRoot.'/course_info.dat') || is_dir($metaRoot.'/document'))) {
                 $this->dlog('resolveImportRoot: using meta.archiver_root', ['dir' => $metaRoot]);
@@ -774,8 +791,11 @@ class CourseRestorer
                 }
             }
 
+            // Scan the backups folder only for a course that came from an archive (it has a backup path). A course
+            // built in this very process (a copy) has none: any CourseArchiver_* folder left there by an earlier
+            // import is not its source, and taking it made the copy restore no file at all.
             $scanBase = $this->getCourseBackupsBase();
-            if (is_dir($scanBase)) {
+            if ('' !== $bp && is_dir($scanBase)) {
                 $cands = glob($scanBase.'/CourseArchiver_*', GLOB_ONLYDIR) ?: [];
                 if (empty($cands)) {
                     $tmp = array_diff(scandir($scanBase) ?: [], ['.', '..']);
@@ -803,7 +823,8 @@ class CourseRestorer
             return '';
         };
 
-        $backupRoot = $resolveImportRoot();
+        // A direct copy must not use the files of a backup left on the server by an unfinished import
+        $backupRoot = $this->isDirectCopy() ? '' : $resolveImportRoot();
         $copyMode = '' === $backupRoot;
         $srcRoot = $copyMode ? null : ($backupRoot.'/');
 
@@ -1528,8 +1549,8 @@ class CourseRestorer
                 $resourceFile = $entity->getResourceNode()?->getFirstResourceFile();
                 if ($resourceFile instanceof ResourceFile) {
                     $resourceFile->setMimeType('text/html');
-                    Database::getManager()->persist($resourceFile);
-                    Database::getManager()->flush();
+                    Container::getEntityManager()->persist($resourceFile);
+                    Container::getEntityManager()->flush();
                 }
             }
 
@@ -1663,7 +1684,7 @@ class CourseRestorer
                 return;
             }
 
-            $em = Database::getManager();
+            $em = Container::getEntityManager();
 
             /** @var ResourceLinkRepository $linkRepo */
             $linkRepo = $em->getRepository(ResourceLink::class);
@@ -1740,7 +1761,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $catRepo = Container::getForumCategoryRepository();
 
         /** @var CourseEntity|null $courseEntity */
@@ -1939,7 +1960,7 @@ class CourseRestorer
             }
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $catRepo = Container::getForumCategoryRepository();
         $forumRepo = Container::getForumRepository();
 
@@ -2201,7 +2222,7 @@ class CourseRestorer
             return null;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $forumRepo = Container::getForumRepository();
         $threadRepo = Container::getForumThreadRepository();
         $postRepo = Container::getForumPostRepository();
@@ -2335,7 +2356,7 @@ class CourseRestorer
             return null;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $forumRepo = Container::getForumRepository();
         $threadRepo = Container::getForumThreadRepository();
         $postRepo = Container::getForumPostRepository();
@@ -2503,7 +2524,7 @@ class CourseRestorer
         $description = (string) ($e->description ?? ($srcCat->extra['description'] ?? '') ?? '');
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         /** @var CLinkCategoryRepository $catRepo */
         $catRepo = Container::getLinkCategoryRepository();
@@ -2683,7 +2704,7 @@ class CourseRestorer
         ]);
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         /** @var CLinkRepository $linkRepo */
         $linkRepo = Container::getLinkRepository();
@@ -2991,7 +3012,7 @@ class CourseRestorer
             'session_id' => $sessionId,
         ]);
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $course = api_get_course_entity($this->destination_course_id);
         $session = $sessionId ? api_get_session_entity($sessionId) : null;
 
@@ -3147,7 +3168,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $toolRepo = $em->getRepository(Tool::class);
         $cToolRepo = $em->getRepository(CTool::class);
 
@@ -3386,7 +3407,7 @@ class CourseRestorer
         ]);
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $course = api_get_course_entity($this->destination_course_id);
         $session = api_get_session_entity($sessionId);
         $group = null;
@@ -3497,7 +3518,17 @@ class CourseRestorer
                         $destId = (int) $existing->getIid();
                         $this->course->resources[$bagKey][$oldId] ??= new stdClass();
                         $this->course->resources[$bagKey][$oldId]->destination_id = $destId;
-                        $this->restoreEventAttachments($raw, $existing, $originPath, $attachRepo, $em);
+                        if ($this->isDirectCopy()) {
+                            $this->copyAttachments(
+                                $em->find(CCalendarEvent::class, (int) $oldId),
+                                $existing,
+                                $course,
+                                $session,
+                                $em
+                            );
+                        } else {
+                            $this->restoreEventAttachments($raw, $existing, $originPath, $attachRepo, $em);
+                        }
 
                         continue 2;
 
@@ -3517,7 +3548,17 @@ class CourseRestorer
 
                         $this->course->resources[$bagKey][$oldId] ??= new stdClass();
                         $this->course->resources[$bagKey][$oldId]->destination_id = (int) $existing->getIid();
-                        $this->restoreEventAttachments($raw, $existing, $originPath, $attachRepo, $em);
+                        if ($this->isDirectCopy()) {
+                            $this->copyAttachments(
+                                $em->find(CCalendarEvent::class, (int) $oldId),
+                                $existing,
+                                $course,
+                                $session,
+                                $em
+                            );
+                        } else {
+                            $this->restoreEventAttachments($raw, $existing, $originPath, $attachRepo, $em);
+                        }
 
                         continue 2;
 
@@ -3559,13 +3600,105 @@ class CourseRestorer
                 'title' => $title,
             ]);
 
-            $this->restoreEventAttachments($raw, $entity, $originPath, $attachRepo, $em);
+            if ($this->isDirectCopy()) {
+                $this->copyAttachments(
+                    $em->find(CCalendarEvent::class, (int) $oldId),
+                    $entity,
+                    $course,
+                    $session,
+                    $em
+                );
+            } else {
+                $this->restoreEventAttachments($raw, $entity, $originPath, $attachRepo, $em);
+            }
         }
 
         $this->dlog('restore_events: end', [
             'bucket' => $bagKey,
             'count' => $count,
         ]);
+    }
+
+    /**
+     * Copy the attachments of an announcement or event of this platform to its copy. Files are read through the storage
+     * layer, so they can be in a remote storage.
+     *
+     * @return int Number of attachments copied
+     */
+    private function copyAttachments(
+        CAnnouncement|CCalendarEvent|null $source,
+        CAnnouncement|CCalendarEvent $copy,
+        CourseEntity $course,
+        ?SessionEntity $session,
+        EntityManagerInterface $em
+    ): int {
+        if (null === $source || $source === $copy) {
+            return 0;
+        }
+
+        $existing = [];
+        foreach ($copy->getAttachments() as $attachment) {
+            $existing[$attachment->getFilename()] = true;
+        }
+
+        $nodeRepo = Container::getResourceNodeRepository();
+        $copied = 0;
+
+        foreach ($source->getAttachments() as $sourceAttachment) {
+            $filename = $sourceAttachment->getFilename();
+            if (isset($existing[$filename])) {
+                continue;
+            }
+
+            $node = $sourceAttachment->getResourceNode();
+            $file = $node?->getFirstResourceFile();
+            $path = tempnam(sys_get_temp_dir(), 'attachment');
+
+            try {
+                if (null === $file || false === $path) {
+                    throw new RuntimeException('The attachment has no file.');
+                }
+                $stream = $nodeRepo->getResourceNodeFileStream($node, $file);
+                if (!\is_resource($stream) || false === file_put_contents($path, $stream)) {
+                    throw new RuntimeException('The file could not be read.');
+                }
+                fclose($stream);
+
+                if ($sourceAttachment instanceof CAnnouncementAttachment) {
+                    $attachment = (new CAnnouncementAttachment())
+                        ->setPath(uniqid('announce_', true))
+                        ->setSize((int) filesize($path))
+                        ->setAnnouncement($copy)
+                    ;
+                    $attachRepo = Container::getAnnouncementAttachmentRepository();
+                } else {
+                    $attachment = (new CCalendarEventAttachment())->setEvent($copy);
+                    $attachRepo = Container::getCalendarEventAttachmentRepository();
+                }
+
+                $attachment
+                    ->setFilename($filename)
+                    ->setComment((string) $sourceAttachment->getComment())
+                    ->setParent($copy)
+                    ->addCourseLink($course, $session)
+                ;
+                $copy->addAttachment($attachment);
+
+                $em->persist($attachment);
+                $em->flush();
+                $attachRepo->addFileFromPath($attachment, $filename, $path);
+                $copied++;
+            } catch (RuntimeException $e) {
+                // Do not lose the rest of the copy for one missing file
+                error_log('COURSE_COPY: attachment '.$sourceAttachment->getIid().' not copied: '.$e->getMessage());
+            } finally {
+                if (false !== $path && is_file($path)) {
+                    unlink($path);
+                }
+            }
+        }
+
+        return $copied;
     }
 
     /**
@@ -3616,14 +3749,7 @@ class CourseRestorer
             $em->persist($attachment);
             $em->flush();
 
-            if (method_exists($attachRepo, 'addFileFromLocalPath')) {
-                $attachRepo->addFileFromLocalPath($attachment, $resolvedSrc);
-            } else {
-                $dstDir = api_get_path(SYS_COURSE_PATH).$this->course->destination_path.'/upload/calendar/';
-                @mkdir($dstDir, 0775, true);
-                $newName = uniqid('calendar_', true);
-                @copy($resolvedSrc, $dstDir.$newName);
-            }
+            $attachRepo->addFileFromPath($attachment, $filename, $resolvedSrc);
 
             $this->dlog('restore_events: attachment created', [
                 'event_id' => (int) $entity->getIid(),
@@ -3662,7 +3788,7 @@ class CourseRestorer
         ]);
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         $repo = Container::getCourseDescriptionRepository();
 
@@ -4047,7 +4173,7 @@ class CourseRestorer
         ]);
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         // Resolve destination course entity safely (avoid CourseCopy\Course collisions).
         $courseEntity = null;
@@ -4213,6 +4339,7 @@ class CourseRestorer
 
                     // Still ensure attachment rows exist (metadata only).
                     $attachmentsCreated += $this->restoreAnnouncementAttachments(
+                        $oldId,
                         $a,
                         $existing,
                         $courseEntity,
@@ -4305,6 +4432,7 @@ class CourseRestorer
             ]);
 
             $attachmentsCreated += $this->restoreAnnouncementAttachments(
+                $oldId,
                 $a,
                 $entity,
                 $courseEntity,
@@ -4335,6 +4463,7 @@ class CourseRestorer
      * @param mixed $groupEntity
      */
     private function restoreAnnouncementAttachments(
+        int $sourceId,
         object $payload,
         CAnnouncement $announcement,
         CourseEntity $courseEntity,
@@ -4343,6 +4472,16 @@ class CourseRestorer
         string $originPath,
         EntityManagerInterface $em
     ): int {
+        if ($this->isDirectCopy()) {
+            return $this->copyAttachments(
+                $em->find(CAnnouncement::class, $sourceId),
+                $announcement,
+                $courseEntity,
+                $sessionEntity,
+                $em
+            );
+        }
+
         $created = 0;
         $attachments = [];
 
@@ -4472,7 +4611,7 @@ class CourseRestorer
             $em->persist($attachment);
             $em->flush();
 
-            $attachRepo->addFileFromLocalPath($attachment, $sourceFile);
+            $attachRepo->addFileFromPath($attachment, $f, $sourceFile);
 
             $announcement->addAttachment($attachment);
             $existingByFilename[$f] = true;
@@ -4503,7 +4642,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $resources = $this->course->resources;
 
         /** @var CourseEntity $courseEntity */
@@ -4618,7 +4757,7 @@ class CourseRestorer
             if (isset($quiz->question_selection_type) && '' !== (string) $quiz->question_selection_type && null !== $quiz->question_selection_type) {
                 $entity->setQuestionSelectionType((int) $quiz->question_selection_type);
             }
-            if ('true' === api_get_setting('exercise.allow_notification_setting_per_exercise')) {
+            if ('true' === Container::getSettingsManager()->getSetting('exercise.allow_notification_setting_per_exercise', true)) {
                 $entity->setNotifications((string) ($quiz->notifications ?? ''));
             }
             if (isset($quiz->autolaunch)) {
@@ -4683,7 +4822,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $hasChanges = false;
 
         foreach ($categories as $categoryData) {
@@ -4715,7 +4854,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         foreach ($counts as $countData) {
             $row = $this->backupDataToArray($countData);
@@ -4768,7 +4907,7 @@ class CourseRestorer
         $sourceCategoryId = (int) ($row['id'] ?? $row['category_id'] ?? $row['iid'] ?? 0);
 
         if ($sourceCategoryId > 0 && isset($this->quizQuestionCategoryMap[$sourceCategoryId])) {
-            $existingMapped = Database::getManager()
+            $existingMapped = Container::getEntityManager()
                 ->getRepository(CQuizQuestionCategory::class)
                 ->find($this->quizQuestionCategoryMap[$sourceCategoryId])
             ;
@@ -4794,7 +4933,7 @@ class CourseRestorer
                 ->setDescription($description)
             ;
 
-            $em = Database::getManager();
+            $em = Container::getEntityManager();
             $em->persist($category);
             $em->flush();
         }
@@ -4811,7 +4950,7 @@ class CourseRestorer
         CourseEntity $courseEntity,
         ?SessionEntity $sessionEntity
     ): ?CQuizQuestionCategory {
-        $qb = Database::getManager()->createQueryBuilder();
+        $qb = Container::getEntityManager()->createQueryBuilder();
 
         $qb
             ->select('category')
@@ -4868,7 +5007,7 @@ class CourseRestorer
      */
     public function restore_quiz_question($id, int $session_id = 0)
     {
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $resources = $this->course->resources;
 
         if (empty($resources[RESOURCE_QUIZQUESTION]) && !empty($resources['Exercise_Question'])) {
@@ -5106,7 +5245,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
         $surveyRepo = Container::getSurveyRepository();
 
         /** @var CourseEntity $courseEntity */
@@ -5405,7 +5544,7 @@ class CourseRestorer
         }
 
         $surveyRepo = Container::getSurveyRepository();
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         $survey = $surveyRepo->find((int) $survey_id);
         if (!$survey instanceof CSurvey) {
@@ -5572,7 +5711,7 @@ class CourseRestorer
      */
     private function attachScormPackages(): void
     {
-        if ('true' !== api_get_setting('lp.allow_import_scorm_package_in_course_builder')) {
+        if ('true' !== Container::getSettingsManager()->getSetting('lp.allow_import_scorm_package_in_course_builder', true)) {
             return;
         }
 
@@ -5619,7 +5758,7 @@ class CourseRestorer
         /** @var AssetRepository $assetRepo */
         $assetRepo = Container::$container->get(AssetRepository::class);
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         $courseInfo = $this->destination_course_info;
         if (empty($courseInfo) || empty($courseInfo['real_id'])) {
@@ -5668,7 +5807,7 @@ class CourseRestorer
         // A failed flush closes the entity manager. Reopen it and reload what the next packages use.
         $recover = function () use (&$em, &$courseEntity, &$session, &$lpTop, $docRepo, $courseInfo, $sid): void {
             $this->reopenEntityManagerIfClosed();
-            $em = Database::getManager();
+            $em = Container::getEntityManager();
             $courseEntity = api_get_course_entity((int) $courseInfo['real_id']);
             $session = api_get_session_entity($sid);
             $lpTop = $docRepo->ensureLearningPathSystemFolder($courseEntity, $session);
@@ -5876,7 +6015,7 @@ class CourseRestorer
             'document' => \count($docBag),
             'quiz' => \count($quizBag),
             'link' => \count($linkBag),
-            'student_publication' => \count($workBag),
+            'assignment' => \count($workBag),
             'survey' => \count($survBag),
             'forum' => \count($forumB),
         ]);
@@ -5903,6 +6042,7 @@ class CourseRestorer
             'weblink' => ['link', RESOURCE_LINK],
             'url' => ['link', RESOURCE_LINK],
             'work' => ['works', RESOURCE_WORK],
+            'assignment' => ['works', RESOURCE_WORK],
             'student_publication' => ['works', RESOURCE_WORK],
             'survey' => ['survey', RESOURCE_SURVEY],
             'forum' => ['forum', 'forum'],
@@ -6068,7 +6208,7 @@ class CourseRestorer
             'document' => \count($this->course->resources[RESOURCE_DOCUMENT] ?? []),
             'quiz' => \count($this->course->resources[RESOURCE_QUIZ] ?? []),
             'link' => \count($this->course->resources[RESOURCE_LINK] ?? []),
-            'student_publication' => \count($this->course->resources[RESOURCE_WORK] ?? []),
+            'assignment' => \count($this->course->resources[RESOURCE_WORK] ?? []),
             'survey' => \count($this->course->resources[RESOURCE_SURVEY] ?? []),
             'forum' => \count($this->course->resources['forum'] ?? []),
         ]);
@@ -6094,7 +6234,7 @@ class CourseRestorer
         }
 
         // Create LP + items with resolved paths to new destination iids ---
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         $courseEnt = api_get_course_entity((int) $this->destination_course_id);
         if (!$courseEnt) {
@@ -6114,7 +6254,7 @@ class CourseRestorer
         $linkRepo = method_exists(Container::class, 'getLinkRepository') ? Container::getLinkRepository() : null;
         $forumRepo = method_exists(Container::class, 'getForumRepository') ? Container::getForumRepository() : null;
         $surveyRepo = method_exists(Container::class, 'getSurveyRepository') ? Container::getSurveyRepository() : null;
-        $workRepo = method_exists(Container::class, 'getStudentPublicationRepository') ? Container::getStudentPublicationRepository() : null;
+        $workRepo = method_exists(Container::class, 'getAssignmentRepository') ? Container::getAssignmentRepository() : null;
 
         /**
          * Resolve source/backup resource id → destination iid after restore.
@@ -6144,8 +6284,8 @@ class CourseRestorer
                 'document' => [RESOURCE_DOCUMENT, 'document', 'documents'],
                 RESOURCE_LINK => [RESOURCE_LINK, 'link', 'links'],
                 'link' => [RESOURCE_LINK, 'link', 'links'],
-                RESOURCE_WORK => [RESOURCE_WORK, 'works', 'work', 'student_publication'],
-                'works' => [RESOURCE_WORK, 'works', 'work', 'student_publication'],
+                RESOURCE_WORK => [RESOURCE_WORK, 'works', 'work', 'assignment', 'student_publication'],
+                'works' => [RESOURCE_WORK, 'works', 'work', 'assignment', 'student_publication'],
                 'forum' => ['forum', 'forums'],
             ];
             if (isset($aliasMap[$bag])) {
@@ -6385,7 +6525,8 @@ class CourseRestorer
                     return $nid ? (string) $nid : '';
 
                 case 'work':
-                case 'student_publication':
+                case 'assignment':
+                case 'student_publication': // backups of older versions
                     $id = ctype_digit((string) $raw) ? (int) $raw : 0;
                     $nid = $id ? $getDst(RESOURCE_WORK, $id) : 0;
                     if ($nid) {
@@ -6430,7 +6571,7 @@ class CourseRestorer
             // A SCORM learning path only runs from its package (restore_scorm_documents() attaches it).
             // Without one it would be created empty and fail as soon as a learner opens it.
             if (CLp::SCORM_TYPE === $lpType && !$this->isScormPackageRestorable((int) $srcLpId, $lpWrap)) {
-                $scormImportEnabled = 'true' === api_get_setting('lp.allow_import_scorm_package_in_course_builder');
+                $scormImportEnabled = 'true' === Container::getSettingsManager()->getSetting('lp.allow_import_scorm_package_in_course_builder', true);
                 error_log('COURSE_RESTORE: SCORM learning path not restored, its package is not available '.json_encode([
                     'source_lp_id' => (int) $srcLpId,
                     'title' => $title,
@@ -6942,7 +7083,7 @@ class CourseRestorer
         $policy = $this->normalizeFilePolicy($this->file_option ?? null);
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         /** @var CourseEntity $course */
         $course = api_get_course_entity((int) $this->destination_course_id);
@@ -7205,7 +7346,7 @@ class CourseRestorer
         }
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         /** @var CWikiRepository $repo */
         $repo = $em->getRepository(CWiki::class);
@@ -7775,7 +7916,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         /** @var CourseEntity|null $courseEntity */
         $courseEntity = api_get_course_entity($this->destination_course_id);
@@ -8006,7 +8147,7 @@ class CourseRestorer
             return;
         }
 
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         /** @var CourseEntity|null $courseEntity */
         $courseEntity = api_get_course_entity($this->destination_course_id);
@@ -8317,7 +8458,7 @@ class CourseRestorer
     }
 
     /**
-     * Restore Student Publications (works) from backup selection.
+     * Restore Assignments (works) from backup selection.
      * - Honors file policy: FILE_SKIP (1), FILE_RENAME (2), FILE_OVERWRITE (3)
      * - Dedupe across multiple restore calls: if the same item was already restored, reuse it and adjust links.
      * - If "copy only session items" is enabled: skip base restore (sid=0) and enforce session-only link.
@@ -8329,7 +8470,7 @@ class CourseRestorer
         }
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         $copyOnlySessionItems = (bool) (
             $this->course->copy_only_session_items
@@ -8375,8 +8516,8 @@ class CourseRestorer
 
         $sessionEntity = $sessionId ? api_get_session_entity((int) $sessionId) : null;
 
-        /** @var CStudentPublicationRepository $pubRepo */
-        $pubRepo = Container::getStudentPublicationRepository();
+        /** @var CAssignmentRepository $pubRepo */
+        $pubRepo = Container::getAssignmentRepository();
 
         $FILE_SKIP = \defined('FILE_SKIP') ? (int) FILE_SKIP : 1;
         $FILE_RENAME = \defined('FILE_RENAME') ? (int) FILE_RENAME : 2;
@@ -8386,7 +8527,7 @@ class CourseRestorer
 
         $mappedBySource = [];
         // enforce session-only link when copy_only_session_items is enabled.
-        $ensureSessionOnlyLink = function (CStudentPublication $pub) use ($em, $courseEntity, $sessionEntity, $copyOnlySessionItems): void {
+        $ensureSessionOnlyLink = function (CAssignment $pub) use ($em, $courseEntity, $sessionEntity, $copyOnlySessionItems): void {
             if (!$copyOnlySessionItems || !$sessionEntity) {
                 return;
             }
@@ -8429,11 +8570,11 @@ class CourseRestorer
         };
 
         // strict "exists" check, avoiding "session IS NULL" when we are restoring session-only.
-        $findExistingStrict = function (string $title) use ($em, $courseEntity, $sessionEntity, $sessionId): ?CStudentPublication {
+        $findExistingStrict = function (string $title) use ($em, $courseEntity, $sessionEntity, $sessionId): ?CAssignment {
             $qb = $em->createQueryBuilder();
             $qb
                 ->select('w')
-                ->from(CStudentPublication::class, 'w')
+                ->from(CAssignment::class, 'w')
                 ->innerJoin('w.resourceNode', 'rn')
                 ->innerJoin('rn.resourceLinks', 'rl')
                 ->andWhere('w.filetype = :ft')
@@ -8507,8 +8648,8 @@ class CourseRestorer
                 // If already restored earlier (even in another call), don't create again.
                 $alreadyDst = (int) (($obj->destination_id ?? -1) ?: -1);
                 if ($alreadyDst > 0) {
-                    $pub = $em->find(CStudentPublication::class, $alreadyDst);
-                    if ($pub instanceof CStudentPublication) {
+                    $pub = $em->find(CAssignment::class, $alreadyDst);
+                    if ($pub instanceof CAssignment) {
                         $ensureSessionOnlyLink($pub);
                     }
 
@@ -8643,7 +8784,7 @@ class CourseRestorer
                 }
 
                 if (!$existing) {
-                    $pub = (new CStudentPublication())
+                    $pub = (new CAssignment())
                         ->setTitle($title)
                         ->setDescription($rewrittenDescription)
                         ->setFiletype('folder')
@@ -8664,7 +8805,7 @@ class CourseRestorer
 
                     $em->persist($pub);
 
-                    $assignment = (new CStudentPublicationAssignment())
+                    $assignment = (new CAssignmentSettings())
                         ->setPublication($pub)
                         ->setEnableQualification($enableQualification || $qualification > 0.0)
                         ->setAllowMultipleFiles($allowMultipleFiles)
@@ -8681,7 +8822,7 @@ class CourseRestorer
                         try {
                             $link = $pub->getFirstResourceLink();
                             if ($link) {
-                                $eventTitle = \sprintf(get_lang('Handing over of task %s'), $pub->getTitle());
+                                $eventTitle = \sprintf(Container::getTranslator()->trans('Handing over of task %s'), $pub->getTitle());
 
                                 $content = (string) $pub->getDescription();
                                 $content = $this->rewriteHtmlForCourse($content, (int) $sessionId, '[work.calendar]');
@@ -8697,7 +8838,7 @@ class CourseRestorer
                                     ->addLink(clone $link)
                                     ->setStartDate($start)
                                     ->setEndDate($end)
-                                    ->setColor(CCalendarEvent::COLOR_STUDENT_PUBLICATION)
+                                    ->setColor(CCalendarEvent::COLOR_ASSIGNMENT)
                                 ;
 
                                 $em->persist($event);
@@ -8786,10 +8927,14 @@ class CourseRestorer
     public function restore_assets(): void
     {
         if ($this->course->has_resources(RESOURCE_ASSET)) {
-            $resources = $this->course->resources;
+            // Arrays describe attachments, which are restored with their announcement or event
+            $assets = array_filter($this->course->resources[RESOURCE_ASSET], 'is_object');
+            if ([] === $assets) {
+                return;
+            }
             $path = api_get_path(SYS_COURSE_PATH).$this->course->destination_path.'/';
 
-            foreach ($resources[RESOURCE_ASSET] as $asset) {
+            foreach ($assets as $asset) {
                 // Security: the asset path comes from the backup, so a tampered archive
                 // controls it. Confine the destination to the sub-trees the exporter fills
                 // and neutralize an executable extension, to prevent an arbitrary file
@@ -9951,8 +10096,8 @@ class CourseRestorer
             LINK_EXERCISE => RESOURCE_QUIZ,
             LINK_HOTPOTATOES => RESOURCE_QUIZ,
 
-            // Student publications / works (assignments)
-            LINK_STUDENTPUBLICATION => RESOURCE_WORK,
+            // Assignments / works
+            LINK_ASSIGNMENT => RESOURCE_WORK,
 
             // Learning paths
             LINK_LEARNPATH => RESOURCE_LEARNPATH,
@@ -9978,7 +10123,7 @@ class CourseRestorer
     {
         $resourceClass = match ($linkType) {
             LINK_EXERCISE, LINK_HOTPOTATOES => CQuiz::class,
-            LINK_STUDENTPUBLICATION => CStudentPublication::class,
+            LINK_ASSIGNMENT => CAssignment::class,
             LINK_LEARNPATH => CLp::class,
             LINK_FORUM_THREAD, LINK_FORUM_PARTICIPATION => CForumThread::class,
             LINK_ATTENDANCE => CAttendance::class,
@@ -9990,7 +10135,7 @@ class CourseRestorer
             return null;
         }
 
-        $resource = Database::getManager()->getRepository($resourceClass)->find($legacyRef);
+        $resource = Container::getEntityManager()->getRepository($resourceClass)->find($legacyRef);
         if (!\is_object($resource) || !method_exists($resource, 'getResourceNode')) {
             return null;
         }
@@ -10014,7 +10159,7 @@ class CourseRestorer
         }
 
         /** @var EntityManagerInterface $em */
-        $em = Database::getManager();
+        $em = Container::getEntityManager();
 
         /** @var Course $courseEntity */
         $courseEntity = api_get_course_entity($this->destination_course_id);
@@ -10365,7 +10510,7 @@ class CourseRestorer
      */
     private function isScormPackageRestorable(int $srcLpId, object $lpWrap): bool
     {
-        if ('true' !== api_get_setting('lp.allow_import_scorm_package_in_course_builder')) {
+        if ('true' !== Container::getSettingsManager()->getSetting('lp.allow_import_scorm_package_in_course_builder', true)) {
             return false;
         }
 
@@ -10691,11 +10836,8 @@ class CourseRestorer
      */
     private function projectUploadBase(): string
     {
-        /** @var KernelInterface $kernel */
-        $kernel = Container::$container->get('kernel');
-
-        // Resource uploads live under var/upload/resource (Symfony project dir)
-        return rtrim($kernel->getProjectDir(), '/').'/var/upload/resource';
+        // Resource uploads live under var/upload/resource, or where the test environment moves them
+        return ResourceUploadDirectory::path();
     }
 
     /**
@@ -10784,7 +10926,7 @@ class CourseRestorer
      */
     private function reopenEntityManagerIfClosed(): void
     {
-        if (!Database::getManager()->isOpen()) {
+        if (!Container::getEntityManager()->isOpen()) {
             Container::$container->get('doctrine')->resetManager();
         }
     }
@@ -10793,7 +10935,7 @@ class CourseRestorer
     {
         try {
             // Get the current EntityManager
-            $em = Database::getManager();
+            $em = Container::getEntityManager();
 
             if (!$em->isOpen()) {
                 // If closed, reset the manager to recover from fatal transaction errors

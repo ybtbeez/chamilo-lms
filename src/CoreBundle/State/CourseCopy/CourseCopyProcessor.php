@@ -182,6 +182,7 @@ final class CourseCopyProcessor implements ProcessorInterface
                 \define('FILE_RENAME', 2);
             }
             $restorer->set_file_option(FILE_RENAME);
+            $restorer->setDirectCopy();
             $restored = $restorer->restore($target->getCode());
         } catch (Throwable $exception) {
             $this->logger->error('Course copy failed.', [

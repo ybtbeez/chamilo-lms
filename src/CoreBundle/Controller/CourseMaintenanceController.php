@@ -479,6 +479,7 @@ class CourseMaintenanceController extends AbstractCourseMaintenanceController
                 $restorer->setDebug($this->debug);
             }
 
+            $restorer->setDirectCopy();
             $restorer->restore();
 
             $redirectUrl = \sprintf('/course/%d/home', (int) $cidReqHelper->getCourseEntity()?->getId());

@@ -639,6 +639,7 @@ class CourseHelper
                 $course = $complete ? $cb->build() : $cb->build(0, $originCourse['code']);
                 $cr = new CourseRestorer($course);
                 $cr->set_file_option();
+                $cr->setDirectCopy();
                 $cr->restore($courseCode);
             } catch (Exception $e) {
                 error_log('Error during course template application: '.$e->getMessage());

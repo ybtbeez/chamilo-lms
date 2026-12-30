@@ -67,9 +67,9 @@ final readonly class GradebookLinkExtension implements QueryCollectionExtensionI
             ->setParameter('glx_user', (int) $user->getId())
             ->setParameter('glx_teacher_status', CourseRelUser::TEACHER)
             ->setParameter('glx_coach_type', Session::GENERAL_COACH)
-            ->setParameter('glx_hidden', Course::HIDDEN)
             ->setParameter('glx_closed', Course::CLOSED)
             ->setParameter('glx_course_coach', Session::COURSE_COACH)
+            ->setParameter('glx_hidden', Course::HIDDEN)
         ;
     }
 }

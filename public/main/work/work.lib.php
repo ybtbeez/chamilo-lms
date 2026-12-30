@@ -2046,7 +2046,7 @@ function get_work_user_list(
         // Who may see which row is decided here, in the query, so that the count and the pages agree with
         // what the loop below shows: a learner only gets his own submissions, plus the accepted ones of the
         // others when the course shows the scores.
-        if (!$is_allowed_to_edit && !api_is_drh()) {
+        if (!$is_allowed_to_edit && !api_is_hrm_of_course()) {
             if (0 == (int) ($course_info['show_score'] ?? 1)) {
                 $qb->andWhere('(resource.user = :viewer OR resource.accepted = 1)');
             } else {
@@ -2177,7 +2177,7 @@ function get_work_user_list(
             $accepted = $assignment->getAccepted();
             if (($can_read && $accepted) ||
                 $is_author ||
-                ($is_allowed_to_edit || api_is_drh())
+                ($is_allowed_to_edit || api_is_hrm_of_course())
             ) {
                 // Firstname, lastname, username
                 $work['fullname'] = Display::div(
@@ -2269,7 +2269,7 @@ function get_work_user_list(
                     $alreadyUploaded = '';
                     if ($correctionEntity) {
                         $alreadyUploaded = '<br />'.
-                            $assignment->getResourceNode()->getTitle().' '.$correctionIconSmall;
+                            api_htmlentities($assignment->getResourceNode()->getTitle(), ENT_QUOTES).' '.$correctionIconSmall;
                     }
 
                     $correction = '
@@ -4037,7 +4037,7 @@ function sendAlertToUsers($workInfo, $workId, $courseInfo, $sessionId = 0)
             $message = $userPostedADocument."<br />";
             $message .= get_lang('Date sent')." : ".api_format_date(api_get_local_time())."<br />";
             $message .= get_lang('Assignment name')." : ".Display::url($workInfo['title'], $folderUrl)."<br />";
-            $message .= get_lang('Filename')." : ".$workData['title']."<br />";
+            $message .= get_lang('Filename')." : ".api_htmlentities($workData['title'], ENT_QUOTES)."<br />";
             $message .= '<a href="'.$fileUrl.'">'.get_lang('Download link')."</a><br />";
 
             MessageManager::send_message_simple(
@@ -5938,10 +5938,12 @@ function protectWork($courseInfo, $workId, bool $isOwnSubmission = false)
         api_not_allowed(true);
     }
 
-    /*$visibility = api_get_item_visibility($courseInfo, 'work', $workId, $sessionId);
-    if ($visibility != 1) {
+    // The coaches of the session read the hidden assignments too, even when they may not edit them.
+    if (!($sessionId > 0 && api_is_coach($sessionId, (int) $courseInfo['real_id'], false))
+        && !workIsPublishedInCourseSession((int) $workId, (int) $courseInfo['real_id'], (int) $sessionId)
+    ) {
         api_not_allowed(true);
-    }*/
+    }
 
     $isAllow = allowOnlySubscribedUser($userId, $workId, $courseInfo['real_id']);
     if (empty($isAllow)) {
@@ -5967,6 +5969,45 @@ function protectWork($courseInfo, $workId, bool $isOwnSubmission = false)
             api_not_allowed(true);
         }
     }
+}
+
+/**
+ * Tells whether the assignment is published (not hidden) in the given course and session context. Inside a session
+ * the session's own links decide when there are some, otherwise the base course links do.
+ */
+function workIsPublishedInCourseSession(int $workId, int $courseId, int $sessionId): bool
+{
+    $work = Container::getAssignmentRepository()->find($workId);
+    $node = $work?->getResourceNode();
+    if (null === $node) {
+        return false;
+    }
+
+    $sessionLinks = [];
+    $baseLinks = [];
+    foreach ($node->getResourceLinks() as $link) {
+        if (null !== $link->getUser()
+            || null !== $link->getDeletedAt()
+            || $link->getCourse()?->getId() !== $courseId
+        ) {
+            continue;
+        }
+        $linkSessionId = (int) $link->getSession()?->getId();
+        if ($sessionId > 0 && $linkSessionId === $sessionId) {
+            $sessionLinks[] = $link;
+        } elseif (0 === $linkSessionId) {
+            $baseLinks[] = $link;
+        }
+    }
+
+    $links = !empty($sessionLinks) ? $sessionLinks : $baseLinks;
+    foreach ($links as $link) {
+        if ($link->isPublished()) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 function deleteCorrection(CAssignment $work)

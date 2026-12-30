@@ -18,6 +18,7 @@ use Chamilo\CoreBundle\Framework\Container;
 use Chamilo\CoreBundle\Helpers\UserHelper;
 use Chamilo\CoreBundle\Repository\ResourceNodeRepository;
 use Chamilo\CoreBundle\Security\Authorization\Voter\CourseVoter;
+use Chamilo\CoreBundle\Security\CourseRegistrationTrait;
 use Chamilo\CoreBundle\Settings\SettingsManager;
 use DateTimeInterface;
 use Doctrine\ORM\EntityManagerInterface;
@@ -38,6 +39,8 @@ use const STUDENT;
 
 trait PortfolioAccessHelperTrait
 {
+    use CourseRegistrationTrait;
+
     private function getPortfolioCurrentUser(UserHelper $userHelper): User
     {
         $user = $userHelper->getCurrent();
@@ -150,7 +153,33 @@ trait PortfolioAccessHelperTrait
             return false;
         }
 
-        return true;
+        return $this->canWritePortfolioCourse($security, $currentUser, $course, $session);
+    }
+
+    /**
+     * Writing needs a real subscription: a guest of an open course may only read.
+     */
+    private function canWritePortfolioCourse(
+        Security $security,
+        User $currentUser,
+        Course $course,
+        ?Session $session,
+    ): bool {
+        return $security->isGranted('ROLE_ADMIN')
+            || $security->isGranted('ROLE_SESSION_MANAGER')
+            || $this->canManagePortfolioCourse($security, $currentUser, $course, $session)
+            || $this->isRegisteredInCourse($currentUser, $course, $session);
+    }
+
+    private function assertPortfolioWriteAccess(
+        Security $security,
+        User $currentUser,
+        ?Course $course,
+        ?Session $session,
+    ): void {
+        if ($course instanceof Course && !$this->canWritePortfolioCourse($security, $currentUser, $course, $session)) {
+            throw new AccessDeniedHttpException($this->getGuestWriteMessage());
+        }
     }
 
     private function isPortfolioCourseUser(User $user, Course $course, ?Session $session): bool
@@ -223,8 +252,11 @@ trait PortfolioAccessHelperTrait
             return true;
         }
 
+        // "Visible" means visible to the members of its course: without that course in the request,
+        // only a personal item is shared.
         if (!$course instanceof Course) {
-            return Portfolio::VISIBILITY_VISIBLE === $item->getVisibility();
+            return Portfolio::VISIBILITY_VISIBLE === $item->getVisibility()
+                && $this->canViewPortfolioItemOutsideCourse($item, $currentUser);
         }
 
         return match ($item->getVisibility()) {
@@ -239,6 +271,23 @@ trait PortfolioAccessHelperTrait
             ),
             default => false,
         };
+    }
+
+    /**
+     * "Visible" means visible to the members of the course when the item belongs to one, and to everyone when it does not.
+     */
+    private function canViewPortfolioItemOutsideCourse(Portfolio $item, User $currentUser): bool
+    {
+        $courseLinks = $item->getResourceNode()->getResourceLinks()->filter(
+            static fn (ResourceLink $link): bool => $link->getCourse() instanceof Course
+        );
+
+        return $courseLinks->isEmpty()
+            || $this->security->isGranted('ROLE_ADMIN')
+            || $courseLinks->exists(
+                fn (int|string $key, ResourceLink $link): bool => null === $link->getDeletedAt()
+                    && $this->isPortfolioCourseUser($currentUser, $link->getCourse(), $link->getSession())
+            );
     }
 
     private function canViewPortfolioComment(

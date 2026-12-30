@@ -33,17 +33,24 @@ use Chamilo\CoreBundle\Security\Authorization\LoginAsAuthorizationChecker;
 use Chamilo\CoreBundle\Service\Reporting\ReportIpVisibility;
 use Chamilo\CoreBundle\Service\Reporting\ReportSqlDialect;
 use Chamilo\CoreBundle\Service\Reporting\SessionTimeLimit;
+use ChamiloSession;
 use DateTimeImmutable;
 use DateTimeZone;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Schema\Column;
 use Doctrine\DBAL\Types\Types;
+use ExerciseLib;
+use ExtraField as LegacyExtraField;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
 use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
+use TestCategory;
 use Throwable;
+use UserManager;
 
+use const ENT_HTML5;
+use const ENT_QUOTES;
 use const PATHINFO_FILENAME;
 use const PHP_QUERY_RFC3986;
 use const SORT_NUMERIC;
@@ -72,6 +79,7 @@ final readonly class GlobalReportingSectionQueryService
         'admin-index',
         'admin-coaches',
         'admin-users',
+        'administrators',
         'admin-sessions',
         'admin-courses',
         'expired-certificates',
@@ -103,6 +111,7 @@ final readonly class GlobalReportingSectionQueryService
         'sessions',
         'admin-index',
         'admin-users',
+        'administrators',
         'admin-courses',
         'admin-sessions',
         'admin-coaches',
@@ -176,7 +185,7 @@ final readonly class GlobalReportingSectionQueryService
                 false,
             ),
             'learner-access-details' => $this->getLearnerAccessDetails($context, $filters, $forExport),
-            'learners' => $this->getUsers($context, $filters, self::USER_STATUS_STUDENT, 'Learners', true),
+            'learners' => $this->getUsers($context, $filters, self::USER_STATUS_STUDENT, 'Learners', true, forExport: $forExport),
             'teachers' => $this->getUsers($context, $filters, self::USER_STATUS_TEACHER, 'Teachers', true),
             'student-bosses' => $this->getStudentBossesReport($context, $filters),
             'users' => $this->getUsers(
@@ -191,6 +200,7 @@ final readonly class GlobalReportingSectionQueryService
             'sessions' => $this->getSessions($context, $filters, false),
             'admin-index' => $this->getAdminIndex($context, $filters),
             'admin-users' => $this->getAdminUsers($context, $filters),
+            'administrators' => $this->getAdministrators($filters, $forExport),
             'admin-courses' => $this->getAdminCourseOverview($context, $filters),
             'admin-sessions' => $this->getSessions($context, $filters, true),
             'admin-coaches' => $this->getCoaches($context, $filters),
@@ -203,7 +213,7 @@ final readonly class GlobalReportingSectionQueryService
             'company-summary' => $this->getCompanySummary($context, $filters),
             'learning-results' => $this->getLearningResults($context, $filters, false),
             'session-results' => $this->getLearningResults($context, $filters, true),
-            'exercise-categories' => $this->getExerciseCategories($context, $filters),
+            'exercise-categories' => $this->getExerciseCategories($context, $filters, $forExport),
             'surveys' => $this->getSurveyReport($context, $filters),
             'tutor-planning' => $this->getTutorPlanning($context, $filters),
             'question-stats' => $this->getQuestionStats($context, $filters, false),
@@ -717,6 +727,7 @@ final readonly class GlobalReportingSectionQueryService
         string $title,
         bool $showDetails = false,
         bool $supportsUserStatus = false,
+        bool $forExport = false,
     ): array {
         $userIds = $this->dashboardQueryService->getScopedUserIds($context, $status);
         $meta = [
@@ -825,9 +836,9 @@ final readonly class GlobalReportingSectionQueryService
             ],
         );
 
-        // Only the list of learners offers to edit them, as my_space/user_edit.php does.
-        $editableUserIds = self::USER_STATUS_STUDENT === $status
-            ? $this->editableUserIds($context, array_map('intval', array_column($rows, 'id')))
+        // Only the list of learners offers to edit them, and only to who may use my_space/user_edit.php.
+        $editableUserIds = self::USER_STATUS_STUDENT === $status && $showDetails && !$forExport
+            ? UserManager::getUserIdsEditableFromReporting($context->currentUser, array_map('intval', array_column($rows, 'id')))
             : [];
         foreach ($rows as &$row) {
             $row['id'] = (int) $row['id'];
@@ -861,49 +872,12 @@ final readonly class GlobalReportingSectionQueryService
     }
 
     /**
-     * @param int[] $userIds
-     *
-     * @return int[]
-     */
-    private function editableUserIds(GlobalReportingContext $context, array $userIds): array
-    {
-        if ([] === $userIds || $context->isAdministrator) {
-            return $userIds;
-        }
-        if (!$context->isHumanResourcesManager) {
-            return [];
-        }
-        // The list only has the learners of their sessions and the followed ones, and user_edit.php accepts them all.
-        if ($context->humanResourcesCanAccessAllSessionContent) {
-            return $userIds;
-        }
-
-        return array_map('intval', $this->connection->fetchFirstColumn(
-            'SELECT user_id
-               FROM user_rel_user
-              WHERE friend_user_id = :managerId
-                AND relation_type = :relationType
-                AND user_id IN (:userIds)',
-            [
-                'managerId' => $context->currentUserId(),
-                'relationType' => UserRelUser::USER_RELATION_TYPE_HRM,
-                'userIds' => $userIds,
-            ],
-            [
-                'managerId' => Types::INTEGER,
-                'relationType' => Types::INTEGER,
-                'userIds' => ArrayParameterType::INTEGER,
-            ],
-        ));
-    }
-
-    /**
      * @return array<int, array<string, string|bool>>
      */
     private function userColumns(bool $showDetails, bool $showEmailAddresses = false): array
     {
         $columns = [
-            ['key' => 'officialCode', 'label' => 'Code', 'type' => 'text', 'sortable' => true],
+            ['key' => 'officialCode', 'label' => 'Official code', 'type' => 'text', 'sortable' => true],
             ['key' => 'lastname', 'label' => 'Last name', 'type' => 'text', 'sortable' => true],
             ['key' => 'firstname', 'label' => 'First name', 'type' => 'text', 'sortable' => true],
             ['key' => 'username', 'label' => 'Username', 'type' => 'text', 'sortable' => true],
@@ -911,7 +885,7 @@ final readonly class GlobalReportingSectionQueryService
             ['key' => 'active', 'label' => 'Active', 'type' => 'status'],
             ['key' => 'courseCount', 'label' => 'Courses', 'type' => 'number', 'sortable' => true],
             ['key' => 'sessionCount', 'label' => 'Sessions', 'type' => 'number', 'sortable' => true],
-            ['key' => 'timeSeconds', 'label' => 'Time', 'type' => 'duration'],
+            ['key' => 'timeSeconds', 'label' => 'Time spent', 'type' => 'duration'],
             ['key' => 'firstLogin', 'label' => 'First login in platform', 'type' => 'datetime'],
             ['key' => 'lastLogin', 'label' => 'Latest access', 'type' => 'datetime', 'sortable' => true],
         ];
@@ -1503,7 +1477,7 @@ final readonly class GlobalReportingSectionQueryService
         $columns = [
             ['key' => 'sessionTitle', 'label' => 'Session', 'type' => 'text'],
             ['key' => 'title', 'label' => 'Course', 'type' => 'text'],
-            ['key' => 'timeSeconds', 'label' => 'Time', 'type' => 'duration'],
+            ['key' => 'timeSeconds', 'label' => 'Time spent', 'type' => 'duration'],
             ['key' => 'learningPathProgress', 'label' => 'Progress', 'type' => 'percent'],
             ['key' => 'score', 'label' => 'Score', 'type' => 'percent'],
         ];
@@ -3162,7 +3136,7 @@ final readonly class GlobalReportingSectionQueryService
                 'title' => 'Learning paths',
                 'columns' => [
                     ['key' => 'title', 'label' => 'Learning paths', 'type' => 'text'],
-                    ['key' => 'timeSeconds', 'label' => 'Time', 'type' => 'duration'],
+                    ['key' => 'timeSeconds', 'label' => 'Time spent', 'type' => 'duration'],
                     ['key' => 'bestScore', 'label' => 'Best score', 'type' => 'nullable-percent'],
                     [
                         'key' => 'latestAttemptAverageScore',
@@ -6364,108 +6338,181 @@ final readonly class GlobalReportingSectionQueryService
     }
 
     /**
+     * The attempts at a test in every session, with the score of each question category (formerly
+     * my_space/exercise_category_report.php). ExerciseLib computes the scores, as in the report of the test.
+     *
      * @param array<string, mixed> $filters
      *
      * @return array<string, mixed>
      */
-    private function getExerciseCategories(GlobalReportingContext $context, array $filters): array
+    private function getExerciseCategories(GlobalReportingContext $context, array $filters, bool $forExport): array
     {
         $this->assertAdministratorOrHumanResources($context);
-        $columns = [
-            ['key' => 'course', 'label' => 'Course', 'type' => 'text'],
-            ['key' => 'test', 'label' => 'Tests', 'type' => 'text'],
-            ['key' => 'learners', 'label' => 'Learners', 'type' => 'number'],
-            ['key' => 'attempts', 'label' => 'Attempts', 'type' => 'number'],
-            ['key' => 'score', 'label' => 'Average score', 'type' => 'percent'],
-            ['key' => 'lastAttempt', 'label' => 'Latest attempt', 'type' => 'date-status'],
-        ];
+        $title = 'Exercise report by category for all sessions';
+        $courseId = (int) $filters['courseId'];
+        $exerciseId = (int) $filters['exerciseId'];
         $meta = [
             'supportsStartDate' => true,
             'supportsCourse' => true,
             'supportsExercise' => true,
             'courseOptions' => $this->getAdminCourseOptions($context),
-            'exerciseOptions' => $this->getAdminExerciseOptions((int) $filters['courseId']),
+            'exerciseOptions' => $this->getAdminExerciseOptions($courseId),
             'submitLabel' => 'Search',
             'canExportCsv' => true,
             'canExportXlsx' => true,
         ];
 
-        if (!$this->hasTables(['c_quiz', 'track_e_exercises', 'resource_link'])) {
-            return $this->emptyResult($filters, 'Exercise report by category for all sessions', $columns, $meta);
+        if ($courseId <= 0 || $exerciseId <= 0) {
+            return $this->result($filters, $title, 0, [], [], [], [], $meta);
         }
-
-        if ((int) $filters['courseId'] <= 0 || (int) $filters['exerciseId'] <= 0) {
-            return $this->result(
-                $filters,
-                'Exercise report by category for all sessions',
-                0,
-                [],
-                $columns,
-                [],
-                [],
-                $meta,
-            );
-        }
-
-        if (!\in_array((int) $filters['courseId'], $this->allAccessUrlCourseIds($context), true)) {
+        if (!\in_array($courseId, $this->allAccessUrlCourseIds($context), true)) {
             throw new AccessDeniedHttpException('The requested course is outside the current access URL.');
         }
 
-        $where = [
-            'resource_link.c_id = :courseId',
-            'quiz.iid = :exerciseId',
-            'resource_link.deleted_at IS NULL',
+        $userFields = $this->getExerciseCategoryUserFields();
+        $columns = [
+            ['key' => 'firstname', 'label' => 'First name', 'type' => 'text', 'sortable' => true],
+            ['key' => 'lastname', 'label' => 'Last name', 'type' => 'text', 'sortable' => true],
+            ['key' => 'username', 'label' => 'Login', 'type' => 'text', 'sortable' => true],
         ];
-        $parameters = [
-            'courseId' => (int) $filters['courseId'],
-            'exerciseId' => (int) $filters['exerciseId'],
-        ];
-        $types = [
-            'courseId' => Types::INTEGER,
-            'exerciseId' => Types::INTEGER,
-        ];
-        if (null !== $filters['startDate']) {
-            $where[] = 'exercise.exe_date >= :startDate';
-            $parameters['startDate'] = $filters['startDate'];
-            $types['startDate'] = Types::DATE_IMMUTABLE;
+        foreach ($userFields as $variable => $label) {
+            $columns[] = ['key' => $variable, 'label' => $label, 'type' => 'text'];
+        }
+        array_push(
+            $columns,
+            ['key' => 'session', 'label' => 'Session', 'type' => 'text'],
+            ['key' => 'session_access_start_date', 'label' => 'Access start date', 'type' => 'text'],
+            ['key' => 'exe_date', 'label' => 'Start date', 'type' => 'text', 'sortable' => true],
+        );
+        $scores = ['score' => ['Score', 'score_percentage', 'only_score', 'total']];
+        foreach (TestCategory::getListOfCategoriesIDForTest($exerciseId, $courseId) as $categoryId => $category) {
+            $key = 'category_'.$categoryId;
+            $scores[$key] = [strip_tags((string) $category['title']), $key.'_score_percentage', $key.'_only_score', $key.'_total'];
+        }
+        foreach ($scores as $key => [$label, $percentage, $score, $maximum]) {
+            // The file has the percentage, the score and the maximum in separate columns.
+            if ($forExport) {
+                $columns[] = ['key' => $percentage, 'label' => $label.' - Percentage', 'type' => 'text'];
+                $columns[] = ['key' => $score, 'label' => $label.' - Note', 'type' => 'text'];
+                $columns[] = ['key' => $maximum, 'label' => $label.' - Test', 'type' => 'text'];
+            } else {
+                $columns[] = ['key' => $key, 'label' => $label, 'type' => 'text', 'sortable' => 'score' === $key];
+            }
         }
 
-        $rows = $this->connection->fetchAllAssociative(
-            'SELECT quiz.iid AS id,
-                    course.title AS course,
-                    quiz.title AS test,
-                    COUNT(exercise.exe_id) AS attempts,
-                    COUNT(DISTINCT exercise.exe_user_id) AS learners,
-                    AVG(CASE WHEN exercise.max_score > 0 THEN exercise.score * 100 / exercise.max_score ELSE 0 END) AS score,
-                    MAX(exercise.exe_date) AS lastAttempt
-               FROM c_quiz quiz
-               INNER JOIN resource_link ON resource_link.resource_node_id = quiz.resource_node_id
-               INNER JOIN course ON course.id = resource_link.c_id
-               LEFT JOIN track_e_exercises exercise
-                   ON exercise.exe_exo_id = quiz.iid
-                  AND exercise.c_id = resource_link.c_id
-              WHERE '.implode(' AND ', $where).'
-           GROUP BY quiz.iid, course.title, quiz.title',
-            $parameters,
-            $types,
-        );
-        foreach ($rows as &$row) {
-            $row['id'] = (int) $row['id'];
-            $row['attempts'] = (int) $row['attempts'];
-            $row['learners'] = (int) $row['learners'];
-            $row['score'] = round((float) ($row['score'] ?? 0), 2);
+        $conditions = ['finished_only' => true];
+        if (null !== $filters['startDate']) {
+            $conditions['exe_date_after'] = $filters['startDate']->format('Y-m-d');
         }
-        unset($row);
+        $sort = (string) $filters['sort'];
+        // The results are empty in the student view, which an administrator may have left on in a course.
+        $studentView = ChamiloSession::read('studentview');
+        ChamiloSession::erase('studentview');
+
+        try {
+            $attempts = ExerciseLib::get_exam_results_data(
+                (int) $filters['offset'],
+                (int) $filters['itemsPerPage'],
+                \in_array($sort, ['firstname', 'lastname', 'username', 'exe_date', 'score'], true) ? $sort : 'firstname',
+                $this->direction((string) $filters['direction']),
+                $exerciseId,
+                $conditions,
+                false,
+                $courseId,
+                true,
+                true,
+                array_keys($userFields),
+                true,
+                'true' === $this->getSettingValue($context, 'exercise_category_round_score_in_export'),
+            );
+            $total = (int) ExerciseLib::get_count_exam_results($exerciseId, $conditions, $courseId, true);
+        } finally {
+            if (null !== $studentView) {
+                ChamiloSession::write('studentview', $studentView);
+            }
+        }
+
+        $rows = [];
+        foreach (\is_array($attempts) ? $attempts : [] as $attempt) {
+            $row = ['id' => (int) $attempt['exe_id']];
+            foreach ($columns as ['key' => $key]) {
+                // The scores and the values of the user fields come as HTML.
+                $row[$key] = trim(html_entity_decode(strip_tags((string) ($attempt[$key] ?? '')), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            }
+            $rows[] = $row;
+        }
 
         return $this->result(
             $filters,
-            'Exercise report by category for all sessions',
-            \count($rows),
+            $title,
+            $total,
             [],
             $columns,
             $rows,
             [],
             $meta,
+        );
+    }
+
+    /**
+     * The user fields of exercise.exercise_category_report_user_extra_fields that exist, with their names.
+     *
+     * @return array<string, string>
+     */
+    private function getExerciseCategoryUserFields(): array
+    {
+        $setting = api_get_setting('exercise.exercise_category_report_user_extra_fields', true);
+        $names = [];
+        foreach (\is_array($setting) ? (array) ($setting['fields'] ?? []) : [] as $variable) {
+            $field = (new LegacyExtraField('user'))->get_handler_field_info_by_field_variable((string) $variable);
+            if (\is_array($field)) {
+                $names[(string) $variable] = (string) $field['display_text'];
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * The administrators of the platform, with their e-mail (formerly my_space/admin.php).
+     *
+     * @param array<string, mixed> $filters
+     *
+     * @return array<string, mixed>
+     */
+    private function getAdministrators(array $filters, bool $forExport): array
+    {
+        $firstNameFirst = $forExport
+            ? $this->nameConventionHelper->isFirstNameFirst()
+            : $this->nameConventionHelper->isSortedByFirstName();
+        $rows = array_map(
+            static fn (array $user): array => [
+                'id' => (int) $user['user_id'],
+                'firstname' => (string) $user['firstname'],
+                'lastname' => (string) $user['lastname'],
+                'email' => (string) $user['email'],
+                'emailUrl' => '' === (string) $user['email'] ? null : 'mailto:'.$user['email'],
+            ],
+            UserManager::getAdministratorRows($firstNameFirst),
+        );
+        $columns = [
+            ['key' => 'firstname', 'label' => 'First name', 'type' => 'text'],
+            ['key' => 'lastname', 'label' => 'Last name', 'type' => 'text'],
+        ];
+        if (!$this->nameConventionHelper->isFirstNameFirst()) {
+            $columns = array_reverse($columns);
+        }
+        $columns[] = ['key' => 'email', 'label' => 'E-mail', 'type' => 'link', 'urlKey' => 'emailUrl'];
+
+        return $this->result(
+            $filters,
+            'Administrators',
+            \count($rows),
+            [],
+            $columns,
+            \array_slice($rows, (int) $filters['offset'], (int) $filters['itemsPerPage']),
+            [],
+            ['canExportCsv' => true, 'canExportXlsx' => true],
         );
     }
 
